@@ -1,4 +1,4 @@
-name: Crypto Orderly Downtrend Scanner
+name: Crypto Orderly Downtrend Scanner & Backtest
 
 on:
   push:
@@ -10,18 +10,22 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: mock (fake data), discover (CoinGecko >= $1M mcap), or live (custom tickers)"
+        description: "Run mode: discover (CoinGecko >= $1M mcap) or live (custom tickers)"
         required: true
-        default: "mock"
+        default: "discover"
         type: choice
         options:
-          - mock
           - discover
           - live
       window:
         description: "Lookback bars (default: 60 for past 60 1d bars)"
         required: false
         default: "60"
+        type: string
+      candle_limit:
+        description: "Historical candles per pair for scan + backtest (default: 240)"
+        required: false
+        default: "240"
         type: string
       interval:
         description: "Candle timeframe (e.g., 1d, 4h)"
@@ -38,9 +42,9 @@ permissions:
   contents: read
 
 jobs:
-  test-and-scan:
+  test-scan-and-backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -51,31 +55,32 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Run unit tests with fake data
+      - name: Run unit tests
         run: python -m unittest discover -s . -p "test_*.py" -v
 
-      - name: Run scanner
+      - name: Run live scanner and historical backtest
         shell: bash
         env:
           COINGECKO_DEMO_API_KEY: ${{ secrets.COINGECKO_DEMO_API_KEY }}
         run: |
           set -euo pipefail
-          MODE="${{ github.event.inputs.mode || 'mock' }}"
+          MODE="${{ github.event.inputs.mode || 'discover' }}"
           WINDOW="${{ github.event.inputs.window || '60' }}"
+          CANDLE_LIMIT="${{ github.event.inputs.candle_limit || '240' }}"
           INTERVAL="${{ github.event.inputs.interval || '1d' }}"
           SYMBOLS="${{ github.event.inputs.symbols || 'BTC,ETH,SOL,ONE,ZETA' }}"
 
-          if [ "$MODE" = "mock" ]; then
-            python scanner.py --mock --window "$WINDOW" --interval "$INTERVAL" --output scan_results.json
-          elif [ "$MODE" = "discover" ]; then
-            python scanner.py --discover --min-market-cap 1000000 --max-coins 60 --window "$WINDOW" --interval "$INTERVAL" --output scan_results.json
+          if [ "$MODE" = "live" ]; then
+            python scanner.py --no-discover --window "$WINDOW" --candle-limit "$CANDLE_LIMIT" --interval "$INTERVAL" --symbols "$SYMBOLS" --output scan_results.json --backtest-output backtest_results.json
           else
-            python scanner.py --interval "$INTERVAL" --window "$WINDOW" --symbols "$SYMBOLS" --output scan_results.json
+            python scanner.py --min-market-cap 1000000 --max-coins 60 --window "$WINDOW" --candle-limit "$CANDLE_LIMIT" --interval "$INTERVAL" --output scan_results.json --backtest-output backtest_results.json
           fi
 
-      - name: Upload scan results artifact
+      - name: Upload scan and backtest artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: scan-results-${{ github.run_id }}
-          path: scan_results.json
+          name: scanner-outputs-${{ github.run_id }}
+          path: |
+            scan_results.json
+            backtest_results.json
           if-no-files-found: error
