@@ -1,0 +1,67 @@
+name: Crypto Orderly Downtrend Scanner
+
+on:
+  schedule:
+    # Runs daily at 00:15 UTC
+    - cron: "15 0 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: mock (fake data) or live (Binance + Gate.io)"
+        required: true
+        default: "mock"
+        type: choice
+        options:
+          - mock
+          - live
+      interval:
+        description: "Candle timeframe (e.g., 1d, 4h)"
+        required: false
+        default: "1d"
+        type: string
+      symbols:
+        description: "Comma-separated symbols for live mode"
+        required: false
+        default: "BTCUSDT,ETHUSDT,SOLUSDT,ONEUSDT,ZETAUSDT"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Run unit tests with fake data
+        run: python -m unittest discover -s . -p "test_*.py" -v
+
+      - name: Run scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODE="${{ github.event.inputs.mode || 'mock' }}"
+          INTERVAL="${{ github.event.inputs.interval || '1d' }}"
+          SYMBOLS="${{ github.event.inputs.symbols || 'BTCUSDT,ETHUSDT,SOLUSDT,ONEUSDT,ZETAUSDT' }}"
+
+          if [ "$MODE" = "mock" ]; then
+            python scanner.py --mock --interval "$INTERVAL" --output scan_results.json
+          else
+            python scanner.py --interval "$INTERVAL" --symbols "$SYMBOLS" --output scan_results.json
+          fi
+
+      - name: Upload scan results artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-results-${{ github.run_id }}
+          path: scan_results.json
+          if-no-files-found: error
