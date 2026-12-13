@@ -1,6 +1,9 @@
 name: Crypto Orderly Downtrend Scanner
 
 on:
+  push:
+    branches:
+      - main
   schedule:
     # Runs daily at 00:15 UTC
     - cron: "15 0 * * *"
