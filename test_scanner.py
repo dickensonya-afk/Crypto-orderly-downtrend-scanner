@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from scanner import (
     Candle,
+    extract_qualifying_coins,
     fetch_binance_candles,
     fetch_gate_candles,
     generate_fake_candles,
@@ -12,20 +13,19 @@ from scanner import (
 )
 
 
-def _make_alternating_chop(n: int = 80) -> list[Candle]:
-    """Deterministic sawtooth/whipsaw series with wide recent ranges."""
+def _make_alternating_chop(n: int = 100) -> list[Candle]:
+    """Deterministic sawtooth/whipsaw series with wide recent ranges over 60 bars."""
     start_ts = 1_760_000_000_000
     day_ms = 86_400_000
-    price = 0.20
+    price = 0.25
     out: list[Candle] = []
     for i in range(n):
-        # Alternating up/down swings with expanding recent range
         swing = 0.055 if (i % 2 == 0) else -0.050
-        if i >= n - 25:
+        if i >= n - 60:
             swing = 0.075 if (i % 2 == 0) else -0.070
         open_px = price
         close_px = max(1e-6, open_px * math.exp(swing))
-        pad = 0.08 if i >= n - 25 else 0.02
+        pad = 0.08 if i >= n - 60 else 0.02
         high_px = max(open_px, close_px) * (1.0 + pad)
         low_px = max(1e-7, min(open_px, close_px) * (1.0 - pad))
         out.append(
@@ -43,21 +43,24 @@ def _make_alternating_chop(n: int = 80) -> list[Candle]:
 
 
 class TestOrderlyDowntrendScanner(unittest.TestCase):
-    def test_orderly_downtrend_scores_higher_than_chop_and_uptrend(self):
+    def test_orderly_downtrend_60d_scores_higher_than_chop_and_uptrend(self):
         walkdown = score_orderly_downtrend(
-            generate_fake_candles(80, "orderly_downtrend", seed=11),
+            generate_fake_candles(100, "orderly_downtrend", seed=11),
             "TEST_DOWN_USDT",
             "fake",
+            window=60,
         )
         chop = score_orderly_downtrend(
-            _make_alternating_chop(80),
+            _make_alternating_chop(100),
             "TEST_CHOP_USDT",
             "fake",
+            window=60,
         )
         up = score_orderly_downtrend(
-            generate_fake_candles(80, "uptrend", seed=33),
+            generate_fake_candles(100, "uptrend", seed=33),
             "TEST_UP_USDT",
             "fake",
+            window=60,
         )
 
         self.assertIsNotNone(walkdown)
@@ -69,9 +72,23 @@ class TestOrderlyDowntrendScanner(unittest.TestCase):
         self.assertFalse(chop.is_match)
         self.assertFalse(up.is_match)
         self.assertLess(walkdown.log_slope_per_bar, 0.0)
-        self.assertGreater(walkdown.log_r2, 0.85)
+        self.assertGreater(walkdown.log_r2, 0.80)
         self.assertGreater(walkdown.composite_score, chop.composite_score)
         self.assertGreater(walkdown.composite_score, up.composite_score)
+
+    def test_coingecko_market_cap_filter_and_stop(self):
+        pages = [
+            [
+                {"id": "tether", "symbol": "usdt", "market_cap": 120_000_000_000},
+                {"id": "harmony", "symbol": "one", "market_cap": 45_000_000},
+                {"id": "micro-coin", "symbol": "mic", "market_cap": 500_000},
+            ],
+            [
+                {"id": "should-not-reach", "symbol": "snr", "market_cap": 900_000_000},
+            ],
+        ]
+        coins = extract_qualifying_coins(pages, min_market_cap=1_000_000.0, max_coins=10)
+        self.assertEqual(coins, [("ONE", "harmony", 45_000_000.0)])
 
     def test_sanitize_drops_bad_candles_and_handles_short_series(self):
         bad = [
@@ -82,7 +99,7 @@ class TestOrderlyDowntrendScanner(unittest.TestCase):
         cleaned = sanitize_candles(bad)
         self.assertEqual(len(cleaned), 1)
         self.assertEqual(cleaned[0].ts, 3000)
-        self.assertIsNone(score_orderly_downtrend(cleaned, "SHORT", "fake"))
+        self.assertIsNone(score_orderly_downtrend(cleaned, "SHORT", "fake", window=60))
 
     def test_binance_and_gate_payload_parsing(self):
         fake_binance = [
