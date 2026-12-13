@@ -10,22 +10,28 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: mock (fake data) or live (Binance + Gate.io)"
+        description: "Run mode: mock (fake data), discover (CoinGecko >= $1M mcap), or live (custom tickers)"
         required: true
         default: "mock"
         type: choice
         options:
           - mock
+          - discover
           - live
+      window:
+        description: "Lookback bars (default: 60 for past 60 1d bars)"
+        required: false
+        default: "60"
+        type: string
       interval:
         description: "Candle timeframe (e.g., 1d, 4h)"
         required: false
         default: "1d"
         type: string
       symbols:
-        description: "Comma-separated symbols for live mode"
+        description: "Comma-separated tickers for live mode (e.g., BTC,ETH,ONE,ZETA)"
         required: false
-        default: "BTCUSDT,ETHUSDT,SOLUSDT,ONEUSDT,ZETAUSDT"
+        default: "BTC,ETH,SOL,ONE,ZETA"
         type: string
 
 permissions:
@@ -34,7 +40,7 @@ permissions:
 jobs:
   test-and-scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -50,16 +56,21 @@ jobs:
 
       - name: Run scanner
         shell: bash
+        env:
+          COINGECKO_DEMO_API_KEY: ${{ secrets.COINGECKO_DEMO_API_KEY }}
         run: |
           set -euo pipefail
           MODE="${{ github.event.inputs.mode || 'mock' }}"
+          WINDOW="${{ github.event.inputs.window || '60' }}"
           INTERVAL="${{ github.event.inputs.interval || '1d' }}"
-          SYMBOLS="${{ github.event.inputs.symbols || 'BTCUSDT,ETHUSDT,SOLUSDT,ONEUSDT,ZETAUSDT' }}"
+          SYMBOLS="${{ github.event.inputs.symbols || 'BTC,ETH,SOL,ONE,ZETA' }}"
 
           if [ "$MODE" = "mock" ]; then
-            python scanner.py --mock --interval "$INTERVAL" --output scan_results.json
+            python scanner.py --mock --window "$WINDOW" --interval "$INTERVAL" --output scan_results.json
+          elif [ "$MODE" = "discover" ]; then
+            python scanner.py --discover --min-market-cap 1000000 --max-coins 60 --window "$WINDOW" --interval "$INTERVAL" --output scan_results.json
           else
-            python scanner.py --interval "$INTERVAL" --symbols "$SYMBOLS" --output scan_results.json
+            python scanner.py --interval "$INTERVAL" --window "$WINDOW" --symbols "$SYMBOLS" --output scan_results.json
           fi
 
       - name: Upload scan results artifact
