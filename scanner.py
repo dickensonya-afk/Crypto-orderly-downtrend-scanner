@@ -1,14 +1,16 @@
 import argparse
 import json
 import math
+import os
 import random
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+COINGECKO_MARKETS_URL = "https://api.coingecko.com/api/v3/coins/markets"
 BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
 GATE_CANDLES_URL = "https://api.gateio.ws/api/v4/spot/candlesticks"
 
@@ -26,7 +28,10 @@ class Candle:
 @dataclass
 class PatternScore:
     symbol: str
+    coingecko_id: str
     exchange: str
+    window_bars: int
+    market_cap_usd: float
     log_slope_per_bar: float
     log_r2: float
     efficiency_ratio: float
@@ -115,17 +120,19 @@ def score_orderly_downtrend(
     candles: List[Candle],
     symbol: str,
     exchange: str,
-    window: int = 25,
-    baseline_window: int = 60,
-    min_r2: float = 0.65,
+    coingecko_id: str = "",
+    window: int = 60,
+    baseline_window: int = 90,
+    min_r2: float = 0.60,
     min_below_sma10: float = 0.65,
-    max_tight_range_ratio: float = 1.15,
+    max_tight_range_ratio: float = 1.20,
+    market_cap_usd: float = 0.0,
 ) -> Optional[PatternScore]:
     """
-    Quantify:
-      1) Orderly negative log-price drift (negative slope + high R^2 + high efficiency ratio)
-      2) Smoothness of 10-SMA (low second-difference jitter relative to 10-SMA movement)
-      3) Tight range (recent average log high-low range vs longer baseline range)
+    Quantify orderly bearish drift over `window` bars (default 60 daily bars):
+      1) Negative log-price slope + R^2 + efficiency ratio
+      2) Smoothness of 10-SMA via second differences of log(SMA10)
+      3) Tight range relative to longer baseline
     """
     clean = sanitize_candles(candles)
     needed = max(window + 10, baseline_window, 20)
@@ -166,7 +173,7 @@ def score_orderly_downtrend(
     base_range = sum(base_slice) / len(base_slice)
     tight_range_ratio = (recent_range / base_range) if base_range > 1e-12 else 1.0
 
-    is_downtrend = slope < -0.001
+    is_downtrend = slope < -0.0008
     is_match = (
         is_downtrend
         and r2 >= min_r2
@@ -186,7 +193,10 @@ def score_orderly_downtrend(
 
     return PatternScore(
         symbol=symbol,
+        coingecko_id=coingecko_id,
         exchange=exchange,
+        window_bars=window,
+        market_cap_usd=round(market_cap_usd, 2),
         log_slope_per_bar=round(slope, 6),
         log_r2=round(r2, 4),
         efficiency_ratio=round(eff_ratio, 4),
@@ -198,18 +208,24 @@ def score_orderly_downtrend(
     )
 
 
-def _http_get_json(url: str, params: Dict[str, object], max_retries: int = 4) -> object:
-    query = urlencode(params)
-    full_url = f"{url}?{query}"
+def _http_get_json(
+    url: str,
+    params: Optional[Dict[str, object]] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+    max_retries: int = 4,
+) -> object:
+    full_url = f"{url}?{urlencode(params)}" if params else url
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; OrderlyTrendScanner/1.0)",
         "Accept": "application/json",
     }
+    if extra_headers:
+        headers.update(extra_headers)
 
     for attempt in range(max_retries + 1):
         req = Request(full_url, headers=headers)
         try:
-            with urlopen(req, timeout=15) as resp:
+            with urlopen(req, timeout=20) as resp:
                 body = resp.read().decode("utf-8")
                 return json.loads(body)
         except HTTPError as exc:
@@ -217,24 +233,98 @@ def _http_get_json(url: str, params: Dict[str, object], max_retries: int = 4) ->
             retry_after = _to_float(retry_after_hdr)
             if exc.code in (418, 429, 500, 502, 503, 504) and attempt < max_retries:
                 sleep_s = (
-                    max(retry_after, 2.0)
+                    max(retry_after, 3.0)
                     if retry_after is not None
-                    else (2.0 ** attempt) + random.uniform(0.2, 0.9)
+                    else (2.5 ** attempt) + random.uniform(0.4, 1.2)
                 )
-                time.sleep(min(sleep_s, 30.0))
+                time.sleep(min(sleep_s, 45.0))
                 continue
             raise RuntimeError(f"HTTP {exc.code} from {full_url}") from exc
         except (URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             if attempt < max_retries:
-                time.sleep((1.5 ** attempt) + random.uniform(0.1, 0.5))
+                time.sleep((1.5 ** attempt) + random.uniform(0.2, 0.6))
                 continue
             raise RuntimeError(f"Network/JSON error for {full_url}: {exc}") from exc
 
     raise RuntimeError(f"Exhausted retries for {full_url}")
 
 
-def fetch_binance_candles(symbol: str, interval: str = "1d", limit: int = 90) -> List[Candle]:
-    """Binance spot klines: [open_time, open, high, low, close, volume, ...]."""
+def extract_qualifying_coins(
+    pages: List[object],
+    min_market_cap: float = 1_000_000.0,
+    max_coins: int = 60,
+) -> List[Tuple[str, str, float]]:
+    """
+    Parse CoinGecko /coins/markets pages ordered by market_cap_desc.
+    Stops once a page contains coins below `min_market_cap`.
+    """
+    stable_tickers = {"USDT", "USDC", "FDUSD", "DAI", "TUSD", "USDP", "BUSD", "EURC"}
+    found: List[Tuple[str, str, float]] = []
+
+    for data in pages:
+        if not isinstance(data, list) or not data:
+            break
+
+        hit_below_threshold = False
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            mcap = _to_float(row.get("market_cap"))
+            if mcap is None or mcap < min_market_cap:
+                hit_below_threshold = True
+                continue
+            sym = str(row.get("symbol", "")).strip().upper()
+            cg_id = str(row.get("id", "")).strip()
+            if not sym or not cg_id or sym in stable_tickers:
+                continue
+            found.append((sym, cg_id, mcap))
+            if len(found) >= max_coins:
+                return found
+
+        if hit_below_threshold:
+            break
+
+    return found
+
+
+def discover_coingecko_coins(
+    min_market_cap: float = 1_000_000.0,
+    max_coins: int = 60,
+    max_pages: int = 12,
+    cg_api_key: Optional[str] = None,
+) -> List[Tuple[str, str, float]]:
+    """Fetch coins from CoinGecko /coins/markets with market_cap >= min_market_cap."""
+    headers: Dict[str, str] = {}
+    if cg_api_key:
+        headers["x-cg-demo-api-key"] = cg_api_key
+
+    pages: List[object] = []
+    for page in range(1, max_pages + 1):
+        data = _http_get_json(
+            COINGECKO_MARKETS_URL,
+            {
+                "vs_currency": "usd",
+                "order": "market_cap_desc",
+                "per_page": 250,
+                "page": page,
+                "sparkline": "false",
+            },
+            extra_headers=headers,
+        )
+        if not isinstance(data, list) or not data:
+            break
+        pages.append(data)
+
+        last_mcap = _to_float(data[-1].get("market_cap")) if isinstance(data[-1], dict) else None
+        if last_mcap is None or last_mcap < min_market_cap:
+            break
+
+        time.sleep(2.5)
+
+    return extract_qualifying_coins(pages, min_market_cap=min_market_cap, max_coins=max_coins)
+
+
+def fetch_binance_candles(symbol: str, interval: str = "1d", limit: int = 100) -> List[Candle]:
     norm_symbol = symbol.replace("/", "").replace("_", "").upper()
     data = _http_get_json(
         BINANCE_KLINES_URL,
@@ -259,11 +349,7 @@ def fetch_binance_candles(symbol: str, interval: str = "1d", limit: int = 90) ->
     return sanitize_candles(candles)
 
 
-def fetch_gate_candles(currency_pair: str, interval: str = "1d", limit: int = 90) -> List[Candle]:
-    """
-    Gate.io spot candlesticks: supports dict {'t','v','c','h','l','o'} and array
-    [t, volume, close, high, low, open] formats.
-    """
+def fetch_gate_candles(currency_pair: str, interval: str = "1d", limit: int = 100) -> List[Candle]:
     pair = currency_pair.upper().replace("/", "_")
     if "_" not in pair and pair.endswith("USDT"):
         pair = f"{pair[:-4]}_USDT"
@@ -303,7 +389,7 @@ def fetch_gate_candles(currency_pair: str, interval: str = "1d", limit: int = 90
 
 
 def generate_fake_candles(
-    n: int = 80,
+    n: int = 100,
     regime: str = "orderly_downtrend",
     seed: int = 42,
 ) -> List[Candle]:
@@ -311,23 +397,23 @@ def generate_fake_candles(
     rng = random.Random(seed)
     start_ts = 1_760_000_000_000
     day_ms = 86_400_000
-    price = 0.15
+    price = 0.25
     candles: List[Candle] = []
 
     for i in range(n):
         ts = start_ts + i * day_ms
         if regime == "orderly_downtrend":
-            if i < n - 30:
-                ret = rng.gauss(-0.005, 0.025)
+            if i < n - 60:
+                ret = rng.gauss(-0.003, 0.025)
                 half_span = rng.uniform(0.015, 0.035)
             else:
-                ret = -0.016 + rng.gauss(0.0, 0.004)
+                ret = -0.012 + rng.gauss(0.0, 0.004)
                 half_span = rng.uniform(0.006, 0.014)
         elif regime == "choppy_whipsaw":
             ret = rng.gauss(0.0, 0.045)
             half_span = rng.uniform(0.03, 0.07)
         else:
-            ret = 0.014 + rng.gauss(0.0, 0.012)
+            ret = 0.012 + rng.gauss(0.0, 0.012)
             half_span = rng.uniform(0.01, 0.025)
 
         open_px = max(1e-6, price)
@@ -346,61 +432,139 @@ def generate_fake_candles(
 def run_scan(
     symbols: List[str],
     mock: bool = False,
+    discover: bool = False,
+    min_market_cap: float = 1_000_000.0,
+    max_coins: int = 60,
+    window: int = 60,
     interval: str = "1d",
     delay_sec: float = 0.35,
+    cg_api_key: Optional[str] = None,
 ) -> List[PatternScore]:
     results: List[PatternScore] = []
 
     if mock:
         fixtures = [
-            ("FAKE_WALKDOWN_USDT", "mock_binance", "orderly_downtrend", 101),
-            ("FAKE_CHOP_USDT", "mock_binance", "choppy_whipsaw", 202),
-            ("FAKE_UPTREND_USDT", "mock_gate", "uptrend", 303),
+            ("FAKE_WALKDOWN_USDT", "mock-walkdown", "mock_binance", "orderly_downtrend", 101, 25_000_000.0),
+            ("FAKE_CHOP_USDT", "mock-chop", "mock_binance", "choppy_whipsaw", 202, 12_000_000.0),
+            ("FAKE_UPTREND_USDT", "mock-up", "mock_gate", "uptrend", 303, 8_500_000.0),
         ]
-        for sym, exch, reg, sd in fixtures:
-            sc = score_orderly_downtrend(generate_fake_candles(80, reg, sd), sym, exch)
+        for sym, cg_id, exch, reg, sd, mcap in fixtures:
+            sc = score_orderly_downtrend(
+                generate_fake_candles(max(100, window + 40), reg, sd),
+                sym,
+                exch,
+                coingecko_id=cg_id,
+                window=window,
+                baseline_window=max(90, window + 30),
+                market_cap_usd=mcap,
+            )
             if sc is not None:
                 results.append(sc)
         return sorted(results, key=lambda x: x.composite_score, reverse=True)
 
-    for sym in symbols:
-        for exchange, fetcher in (("binance", fetch_binance_candles), ("gate", fetch_gate_candles)):
+    coin_rows: List[Tuple[str, str, float]] = []
+    if discover:
+        try:
+            coin_rows = discover_coingecko_coins(
+                min_market_cap=min_market_cap,
+                max_coins=max_coins,
+                cg_api_key=cg_api_key,
+            )
+        except Exception as exc:
+            print(f"[WARN] CoinGecko discovery failed -> {exc}")
+    else:
+        for raw_sym in symbols:
+            clean_sym = raw_sym.upper().replace("/USDT", "").replace("_USDT", "").replace("USDT", "")
+            if clean_sym:
+                coin_rows.append((clean_sym, "", 0.0))
+
+    seen: Set[Tuple[str, str]] = set()
+    limit = max(100, window + 40)
+
+    for ticker, cg_id, mcap in coin_rows:
+        candidates = [
+            ("binance", f"{ticker}USDT", fetch_binance_candles),
+            ("gate", f"{ticker}_USDT", fetch_gate_candles),
+        ]
+        for exchange, pair, fetcher in candidates:
+            key = (exchange, pair)
+            if key in seen:
+                continue
+            seen.add(key)
             try:
-                candles = fetcher(sym, interval=interval, limit=85)
-                sc = score_orderly_downtrend(candles, sym, exchange)
+                candles = fetcher(pair, interval=interval, limit=limit)
+                sc = score_orderly_downtrend(
+                    candles,
+                    pair,
+                    exchange,
+                    coingecko_id=cg_id,
+                    window=window,
+                    baseline_window=max(90, window + 30),
+                    market_cap_usd=mcap,
+                )
                 if sc is not None:
                     results.append(sc)
             except Exception as exc:
-                print(f"[WARN] {exchange}:{sym} skipped -> {exc}")
+                print(f"[WARN] {exchange}:{pair} skipped -> {exc}")
             time.sleep(delay_sec)
 
     return sorted(results, key=lambda x: x.composite_score, reverse=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Orderly downtrend & 10-SMA scanner.")
+    parser = argparse.ArgumentParser(description="CoinGecko market-cap + 60-day downtrend scanner.")
     parser.add_argument("--mock", action="store_true", help="Run using synthetic fake data.")
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="Pull coins from CoinGecko with market_cap >= --min-market-cap.",
+    )
+    parser.add_argument(
+        "--min-market-cap",
+        type=float,
+        default=1_000_000.0,
+        help="Minimum market cap in USD from CoinGecko (default: 1000000).",
+    )
+    parser.add_argument(
+        "--max-coins",
+        type=int,
+        default=60,
+        help="Maximum CoinGecko coins to test per run (default: 60).",
+    )
+    parser.add_argument("--window", type=int, default=60, help="Lookback window in bars (default: 60).")
     parser.add_argument("--interval", default="1d", help="Candle interval (default: 1d).")
     parser.add_argument(
         "--symbols",
-        default="BTCUSDT,ETHUSDT,SOLUSDT,ONEUSDT,ZETAUSDT",
-        help="Comma-separated symbols.",
+        default="BTC,ETH,SOL,ONE,ZETA",
+        help="Comma-separated tickers when --discover is not set.",
     )
     parser.add_argument("--output", default="scan_results.json", help="Output JSON path.")
     args = parser.parse_args()
 
+    cg_key = os.environ.get("COINGECKO_DEMO_API_KEY") or os.environ.get("COINGECKO_API_KEY")
     sym_list = [s.strip() for s in args.symbols.split(",") if s.strip()]
-    scores = run_scan(sym_list, mock=args.mock, interval=args.interval)
+    scores = run_scan(
+        sym_list,
+        mock=args.mock,
+        discover=args.discover,
+        min_market_cap=args.min_market_cap,
+        max_coins=args.max_coins,
+        window=args.window,
+        interval=args.interval,
+        cg_api_key=cg_key,
+    )
 
     with open(args.output, "w", encoding="utf-8") as f:
         json.dump([s.__dict__ for s in scores], f, indent=2)
 
-    print(f"Scored {len(scores)} series -> saved to {args.output}")
+    matches = [s for s in scores if s.is_match]
+    print(f"Scored {len(scores)} series ({len(matches)} matches) -> saved to {args.output}")
     for s in scores:
         print(
-            f"  match={str(s.is_match):5s} | {s.exchange:12s} | {s.symbol:18s} | "
-            f"score={s.composite_score:6.3f} | slope={s.log_slope_per_bar:+.5f} | "
-            f"R2={s.log_r2:.3f} | sm10={s.sma10_smoothness:.3f} | rng={s.tight_range_ratio:.3f}"
+            f"  match={str(s.is_match):5s} | {s.exchange:12s} | {s.symbol:14s} | "
+            f"mcap={s.market_cap_usd:13.0f} | score={s.composite_score:6.3f} | "
+            f"slope={s.log_slope_per_bar:+.5f} | R2={s.log_r2:.3f} | "
+            f"sm10={s.sma10_smoothness:.3f} | rng={s.tight_range_ratio:.3f}"
         )
 
 
