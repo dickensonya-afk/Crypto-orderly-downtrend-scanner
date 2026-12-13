@@ -1,0 +1,1 @@
+# Crypto-orderly-downtrend-scanner
