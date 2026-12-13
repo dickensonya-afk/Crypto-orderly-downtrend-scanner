@@ -1,3 +1,4 @@
+import math
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,36 @@ from scanner import (
 )
 
 
+def _make_alternating_chop(n: int = 80) -> list[Candle]:
+    """Deterministic sawtooth/whipsaw series with wide recent ranges."""
+    start_ts = 1_760_000_000_000
+    day_ms = 86_400_000
+    price = 0.20
+    out: list[Candle] = []
+    for i in range(n):
+        # Alternating up/down swings with expanding recent range
+        swing = 0.055 if (i % 2 == 0) else -0.050
+        if i >= n - 25:
+            swing = 0.075 if (i % 2 == 0) else -0.070
+        open_px = price
+        close_px = max(1e-6, open_px * math.exp(swing))
+        pad = 0.08 if i >= n - 25 else 0.02
+        high_px = max(open_px, close_px) * (1.0 + pad)
+        low_px = max(1e-7, min(open_px, close_px) * (1.0 - pad))
+        out.append(
+            Candle(
+                ts=start_ts + i * day_ms,
+                open=open_px,
+                high=high_px,
+                low=low_px,
+                close=close_px,
+                volume=100_000.0,
+            )
+        )
+        price = close_px
+    return out
+
+
 class TestOrderlyDowntrendScanner(unittest.TestCase):
     def test_orderly_downtrend_scores_higher_than_chop_and_uptrend(self):
         walkdown = score_orderly_downtrend(
@@ -19,7 +50,7 @@ class TestOrderlyDowntrendScanner(unittest.TestCase):
             "fake",
         )
         chop = score_orderly_downtrend(
-            generate_fake_candles(80, "choppy_whipsaw", seed=22),
+            _make_alternating_chop(80),
             "TEST_CHOP_USDT",
             "fake",
         )
