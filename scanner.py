@@ -42,6 +42,23 @@ class PatternScore:
     is_match: bool
 
 
+@dataclass
+class BacktestEvent:
+    symbol: str
+    coingecko_id: str
+    exchange: str
+    signal_ts: int
+    market_cap_usd: float
+    log_slope_per_bar: float
+    log_r2: float
+    sma10_smoothness: float
+    tight_range_ratio: float
+    composite_score: float
+    fwd_ret_5: Optional[float]
+    fwd_ret_15: Optional[float]
+    fwd_max_dd_15: Optional[float]
+
+
 def _to_float(val: object) -> Optional[float]:
     if val is None or isinstance(val, bool):
         return None
@@ -208,6 +225,71 @@ def score_orderly_downtrend(
     )
 
 
+def backtest_orderly_downtrend(
+    candles: List[Candle],
+    symbol: str,
+    exchange: str,
+    coingecko_id: str = "",
+    market_cap_usd: float = 0.0,
+    window: int = 60,
+    baseline_window: int = 90,
+    step: int = 5,
+) -> List[BacktestEvent]:
+    """Slide across historical candle slices and record forward returns when `is_match` fires."""
+    clean = sanitize_candles(candles)
+    min_hist = max(window + 10, baseline_window, 20)
+    events: List[BacktestEvent] = []
+    if len(clean) <= min_hist or step < 1:
+        return events
+
+    for end_idx in range(min_hist, len(clean), step):
+        sub = clean[:end_idx]
+        sc = score_orderly_downtrend(
+            sub,
+            symbol=symbol,
+            exchange=exchange,
+            coingecko_id=coingecko_id,
+            window=window,
+            baseline_window=baseline_window,
+            market_cap_usd=market_cap_usd,
+        )
+        if sc is None or not sc.is_match:
+            continue
+
+        entry_px = clean[end_idx - 1].close
+        fwd_5: Optional[float] = None
+        if end_idx + 5 <= len(clean):
+            fwd_5 = round((clean[end_idx + 4].close / entry_px) - 1.0, 4)
+
+        fwd_15: Optional[float] = None
+        fwd_dd_15: Optional[float] = None
+        if end_idx + 15 <= len(clean):
+            slice_15 = clean[end_idx : end_idx + 15]
+            fwd_15 = round((slice_15[-1].close / entry_px) - 1.0, 4)
+            min_low = min(c.low for c in slice_15)
+            fwd_dd_15 = round((min_low / entry_px) - 1.0, 4)
+
+        events.append(
+            BacktestEvent(
+                symbol=symbol,
+                coingecko_id=coingecko_id,
+                exchange=exchange,
+                signal_ts=clean[end_idx - 1].ts,
+                market_cap_usd=round(market_cap_usd, 2),
+                log_slope_per_bar=sc.log_slope_per_bar,
+                log_r2=sc.log_r2,
+                sma10_smoothness=sc.sma10_smoothness,
+                tight_range_ratio=sc.tight_range_ratio,
+                composite_score=sc.composite_score,
+                fwd_ret_5=fwd_5,
+                fwd_ret_15=fwd_15,
+                fwd_max_dd_15=fwd_dd_15,
+            )
+        )
+
+    return events
+
+
 def _http_get_json(
     url: str,
     params: Optional[Dict[str, object]] = None,
@@ -324,7 +406,7 @@ def discover_coingecko_coins(
     return extract_qualifying_coins(pages, min_market_cap=min_market_cap, max_coins=max_coins)
 
 
-def fetch_binance_candles(symbol: str, interval: str = "1d", limit: int = 100) -> List[Candle]:
+def fetch_binance_candles(symbol: str, interval: str = "1d", limit: int = 240) -> List[Candle]:
     norm_symbol = symbol.replace("/", "").replace("_", "").upper()
     data = _http_get_json(
         BINANCE_KLINES_URL,
@@ -349,7 +431,7 @@ def fetch_binance_candles(symbol: str, interval: str = "1d", limit: int = 100) -
     return sanitize_candles(candles)
 
 
-def fetch_gate_candles(currency_pair: str, interval: str = "1d", limit: int = 100) -> List[Candle]:
+def fetch_gate_candles(currency_pair: str, interval: str = "1d", limit: int = 240) -> List[Candle]:
     pair = currency_pair.upper().replace("/", "_")
     if "_" not in pair and pair.endswith("USDT"):
         pair = f"{pair[:-4]}_USDT"
@@ -388,81 +470,22 @@ def fetch_gate_candles(currency_pair: str, interval: str = "1d", limit: int = 10
     return sanitize_candles(candles)
 
 
-def generate_fake_candles(
-    n: int = 100,
-    regime: str = "orderly_downtrend",
-    seed: int = 42,
-) -> List[Candle]:
-    """Generate synthetic OHLCV candles for deterministic testing."""
-    rng = random.Random(seed)
-    start_ts = 1_760_000_000_000
-    day_ms = 86_400_000
-    price = 0.25
-    candles: List[Candle] = []
-
-    for i in range(n):
-        ts = start_ts + i * day_ms
-        if regime == "orderly_downtrend":
-            if i < n - 60:
-                ret = rng.gauss(-0.003, 0.025)
-                half_span = rng.uniform(0.015, 0.035)
-            else:
-                ret = -0.012 + rng.gauss(0.0, 0.004)
-                half_span = rng.uniform(0.006, 0.014)
-        elif regime == "choppy_whipsaw":
-            ret = rng.gauss(0.0, 0.045)
-            half_span = rng.uniform(0.03, 0.07)
-        else:
-            ret = 0.012 + rng.gauss(0.0, 0.012)
-            half_span = rng.uniform(0.01, 0.025)
-
-        open_px = max(1e-6, price)
-        close_px = max(1e-6, open_px * math.exp(ret))
-        high_px = max(open_px, close_px) * (1.0 + half_span * 0.6)
-        low_px = max(1e-7, min(open_px, close_px) * (1.0 - half_span * 0.6))
-        vol = rng.uniform(50_000, 250_000)
-        candles.append(
-            Candle(ts=ts, open=open_px, high=high_px, low=low_px, close=close_px, volume=vol)
-        )
-        price = close_px
-
-    return candles
-
-
-def run_scan(
+def run_live_scan_and_backtest(
     symbols: List[str],
-    mock: bool = False,
-    discover: bool = False,
+    discover: bool = True,
     min_market_cap: float = 1_000_000.0,
     max_coins: int = 60,
     window: int = 60,
+    candle_limit: int = 240,
     interval: str = "1d",
     delay_sec: float = 0.35,
     cg_api_key: Optional[str] = None,
-) -> List[PatternScore]:
-    results: List[PatternScore] = []
-
-    if mock:
-        fixtures = [
-            ("FAKE_WALKDOWN_USDT", "mock-walkdown", "mock_binance", "orderly_downtrend", 101, 25_000_000.0),
-            ("FAKE_CHOP_USDT", "mock-chop", "mock_binance", "choppy_whipsaw", 202, 12_000_000.0),
-            ("FAKE_UPTREND_USDT", "mock-up", "mock_gate", "uptrend", 303, 8_500_000.0),
-        ]
-        for sym, cg_id, exch, reg, sd, mcap in fixtures:
-            sc = score_orderly_downtrend(
-                generate_fake_candles(max(100, window + 40), reg, sd),
-                sym,
-                exch,
-                coingecko_id=cg_id,
-                window=window,
-                baseline_window=max(90, window + 30),
-                market_cap_usd=mcap,
-            )
-            if sc is not None:
-                results.append(sc)
-        return sorted(results, key=lambda x: x.composite_score, reverse=True)
-
+) -> Tuple[List[PatternScore], List[BacktestEvent]]:
+    """Run live CoinGecko discovery + Binance/Gate.io scoring and historical backtest."""
+    scores: List[PatternScore] = []
+    backtest_events: List[BacktestEvent] = []
     coin_rows: List[Tuple[str, str, float]] = []
+
     if discover:
         try:
             coin_rows = discover_coingecko_coins(
@@ -472,14 +495,16 @@ def run_scan(
             )
         except Exception as exc:
             print(f"[WARN] CoinGecko discovery failed -> {exc}")
-    else:
+
+    if not coin_rows:
         for raw_sym in symbols:
             clean_sym = raw_sym.upper().replace("/USDT", "").replace("_USDT", "").replace("USDT", "")
             if clean_sym:
                 coin_rows.append((clean_sym, "", 0.0))
 
     seen: Set[Tuple[str, str]] = set()
-    limit = max(100, window + 40)
+    limit = max(candle_limit, window + 60)
+    baseline_win = max(90, window + 30)
 
     for ticker, cg_id, mcap in coin_rows:
         candidates = [
@@ -499,25 +524,37 @@ def run_scan(
                     exchange,
                     coingecko_id=cg_id,
                     window=window,
-                    baseline_window=max(90, window + 30),
+                    baseline_window=baseline_win,
                     market_cap_usd=mcap,
                 )
                 if sc is not None:
-                    results.append(sc)
+                    scores.append(sc)
+
+                bt = backtest_orderly_downtrend(
+                    candles,
+                    symbol=pair,
+                    exchange=exchange,
+                    coingecko_id=cg_id,
+                    market_cap_usd=mcap,
+                    window=window,
+                    baseline_window=baseline_win,
+                )
+                backtest_events.extend(bt)
             except Exception as exc:
                 print(f"[WARN] {exchange}:{pair} skipped -> {exc}")
             time.sleep(delay_sec)
 
-    return sorted(results, key=lambda x: x.composite_score, reverse=True)
+    scores.sort(key=lambda x: x.composite_score, reverse=True)
+    backtest_events.sort(key=lambda x: x.signal_ts, reverse=True)
+    return scores, backtest_events
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CoinGecko market-cap + 60-day downtrend scanner.")
-    parser.add_argument("--mock", action="store_true", help="Run using synthetic fake data.")
+    parser = argparse.ArgumentParser(description="Live CoinGecko mcap + 60-day downtrend scanner & backtester.")
     parser.add_argument(
-        "--discover",
+        "--no-discover",
         action="store_true",
-        help="Pull coins from CoinGecko with market_cap >= --min-market-cap.",
+        help="Skip CoinGecko discovery and use --symbols directly.",
     )
     parser.add_argument(
         "--min-market-cap",
@@ -532,24 +569,36 @@ def main() -> None:
         help="Maximum CoinGecko coins to test per run (default: 60).",
     )
     parser.add_argument("--window", type=int, default=60, help="Lookback window in bars (default: 60).")
+    parser.add_argument(
+        "--candle-limit",
+        type=int,
+        default=240,
+        help="Historical candles per pair for live scan + backtest (default: 240).",
+    )
     parser.add_argument("--interval", default="1d", help="Candle interval (default: 1d).")
     parser.add_argument(
         "--symbols",
         default="BTC,ETH,SOL,ONE,ZETA",
-        help="Comma-separated tickers when --discover is not set.",
+        help="Comma-separated fallback/custom tickers.",
     )
-    parser.add_argument("--output", default="scan_results.json", help="Output JSON path.")
+    parser.add_argument("--output", default="scan_results.json", help="Live scan JSON output path.")
+    parser.add_argument(
+        "--backtest-output",
+        default="backtest_results.json",
+        help="Historical backtest JSON output path.",
+    )
     args = parser.parse_args()
 
     cg_key = os.environ.get("COINGECKO_DEMO_API_KEY") or os.environ.get("COINGECKO_API_KEY")
     sym_list = [s.strip() for s in args.symbols.split(",") if s.strip()]
-    scores = run_scan(
-        sym_list,
-        mock=args.mock,
-        discover=args.discover,
+
+    scores, bt_events = run_live_scan_and_backtest(
+        symbols=sym_list,
+        discover=not args.no_discover,
         min_market_cap=args.min_market_cap,
         max_coins=args.max_coins,
         window=args.window,
+        candle_limit=args.candle_limit,
         interval=args.interval,
         cg_api_key=cg_key,
     )
@@ -557,11 +606,15 @@ def main() -> None:
     with open(args.output, "w", encoding="utf-8") as f:
         json.dump([s.__dict__ for s in scores], f, indent=2)
 
+    with open(args.backtest_output, "w", encoding="utf-8") as f:
+        json.dump([e.__dict__ for e in bt_events], f, indent=2)
+
     matches = [s for s in scores if s.is_match]
-    print(f"Scored {len(scores)} series ({len(matches)} matches) -> saved to {args.output}")
-    for s in scores:
+    print(f"Live scan: {len(scores)} series ({len(matches)} matches) -> {args.output}")
+    print(f"Backtest: {len(bt_events)} historical signal events -> {args.backtest_output}")
+    for s in scores[:25]:
         print(
-            f"  match={str(s.is_match):5s} | {s.exchange:12s} | {s.symbol:14s} | "
+            f"  match={str(s.is_match):5s} | {s.exchange:7s} | {s.symbol:14s} | "
             f"mcap={s.market_cap_usd:13.0f} | score={s.composite_score:6.3f} | "
             f"slope={s.log_slope_per_bar:+.5f} | R2={s.log_r2:.3f} | "
             f"sm10={s.sma10_smoothness:.3f} | rng={s.tight_range_ratio:.3f}"
